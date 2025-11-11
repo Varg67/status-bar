@@ -1,0 +1,450 @@
+// ==UserScript==
+// @name         Kindroid Character Status Bar (STATUS JSON only) + Max/Min + Nub + Auto-Hide Status Line
+// @namespace    https://kindroid-helper.local
+// @version      0.2.3
+// @description  Reads only: [STATUS] {"char":"Kim","mood":72,"stress":18,"energy":64,"health":88,"will":74}. Adds Max/Min, a clickable nub when hidden, and auto-hides the [STATUS] line in chat (no Stylus needed).
+// @author       You
+// @match        https://kindroid.ai/*
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STORAGE_KEY = 'kstatus_jsononly_v023';
+  const allowedKeys = ['mood','stress','energy','health','will'];
+  const defaultState = {
+    visible: true,
+    minimized: false,
+    scale: 1,
+    dock: 'bottom-left',
+    selectedCharacter: '',
+    metrics: {}
+  };
+
+  const state = loadState();
+
+  // ---------------- State helpers ----------------
+  function loadState(){
+    try {
+      const raw = GM_getValue(STORAGE_KEY, null);
+      if (!raw) return structuredClone(defaultState);
+      return Object.assign(structuredClone(defaultState), JSON.parse(raw));
+    } catch { return structuredClone(defaultState); }
+  }
+  function saveState(){ try { GM_setValue(STORAGE_KEY, JSON.stringify(state)); } catch {} }
+
+  // ---------------- Utils ----------------
+  const clamp100 = n => Math.max(0, Math.min(100, Math.round(Number(n)||0)));
+  const esc = s => (s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const clamp01 = x => Math.max(0, Math.min(1, x));
+  function hslToHex(h, s, l){
+    h = h%360; s = clamp01(s); l = clamp01(l);
+    const a = s * Math.min(l, 1 - l);
+    const f = n => {
+      const k = (n + h/30) % 12;
+      const c = l - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1)));
+      return Math.round(255 * c).toString(16).padStart(2,'0');
+    };
+    return `#${f(0)}${f(8)}${f(4)}`;
+  }
+  const autoColor = v => hslToHex(0 + (120 * clamp01(v/100)), 0.72, 0.5);
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+
+  // ---------------- Styles ----------------
+  GM_addStyle(`
+    :root { --ksz: 2147483600; --ksbg:#0f1118ee; --ksfg:#e7ecf3; --ksb:#273041; --ksm:#9aa4b2; }
+    .kstat { position:fixed; inset:auto auto 14px 14px; z-index:var(--ksz); width:360px; background:var(--ksbg); color:var(--ksfg); border:1px solid var(--ksb); border-radius:12px; backdrop-filter:blur(6px); box-shadow:0 8px 24px rgba(0,0,0,.35); font:12.5px/1.3 system-ui,Segoe UI,Roboto; transform-origin:bottom left; }
+    .kstat.top-left{ inset:14px auto auto 14px; transform-origin:top left; }
+    .kstat.top-right{ inset:14px 14px auto auto; transform-origin:top right; }
+    .kstat.bottom-right{ inset:auto 14px 14px auto; transform-origin:bottom right; }
+    .kstat.min{ width:260px; }
+    .ks-h{ display:flex; align-items:center; justify-content:space-between; padding:8px 10px; border-bottom:1px solid var(--ksb); cursor:move; }
+    .ks-title{ font-weight:700; letter-spacing:.3px; }
+    .ks-row{ display:flex; gap:6px; align-items:center; }
+    .ks-btn{ border:1px solid var(--ksb); background:#141a2a; color:var(--ksfg); padding:4px 8px; border-radius:8px; cursor:pointer; }
+    .ks-num,.ks-sel{ border:1px solid var(--ksb); background:#0c1220; color:var(--ksfg); border-radius:8px; padding:4px 6px; font-size:12px; }
+    .ks-b{ padding:8px 10px; max-height:46vh; overflow:auto; }
+    .ks-f{ padding:8px 10px; border-top:1px dashed var(--ksb); display:flex; gap:6px; align-items:center; justify-content:space-between; }
+    .bar{ display:grid; grid-template-columns: 90px 1fr 40px; gap:8px; align-items:center; margin-bottom:8px; }
+    .lbl{ font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .track{ position:relative; height:14px; background:#0b1220; border:1px solid var(--ksb); border-radius:999px; overflow:hidden; cursor:ew-resize; }
+    .fill{ position:absolute; inset:0 auto 0 0; width:0%; background:#58a; }
+    .pct{ text-align:right; color:var(--ksm); }
+    .kstat.min .ks-b, .kstat.min .ks-f{ display:none; }
+    .kmini{ display:flex; gap:4px; padding:6px 8px; border-top:1px solid var(--ksb); }
+    .mcell{ flex:1 1 auto; height:8px; background:#223; border-radius:999px; overflow:hidden; position:relative; }
+    .mfill{ position:absolute; inset:0 auto 0 0; width:0%; background:#58a; }
+    .kstat.flash{ box-shadow:0 0 0 2px rgba(110,168,254,.55), 0 8px 24px rgba(0,0,0,.35); }
+    .kstat-hidden{ display:none!important; }
+
+    /* Nub visible when the panel is hidden */
+    .kstat-nub {
+      position: fixed; z-index: var(--ksz);
+      width: 28px; height: 88px;
+      background:#0b1220; color:#e7ecf3;
+      border:1px solid var(--ksb); border-radius:10px;
+      box-shadow:0 6px 16px rgba(0,0,0,.35);
+      display:flex; align-items:center; justify-content:center;
+      cursor:pointer; opacity:.85; user-select:none;
+    }
+    .kstat-nub span { writing-mode: vertical-rl; transform: rotate(180deg); font-size:11px; letter-spacing:.5px; }
+    .kstat-nub:hover { opacity:1; }
+    .kstat-nub.top-left    { inset: 14px auto auto 6px; }
+    .kstat-nub.top-right   { inset: 14px 6px auto auto; }
+    .kstat-nub.bottom-left { inset: auto auto 14px 6px; }
+    .kstat-nub.bottom-right{ inset: auto 6px 14px auto; }
+
+    .kstat-toast{ position:fixed; bottom:14px; left:50%; transform:translate(-50%,6px); background:#0b1220; color:#e7ecf3; border:1px solid var(--ksb); border-radius:8px; padding:6px 10px; opacity:0; transition:all .2s ease; z-index:var(--ksz); }
+    .kstat-toast.show{ opacity:1; transform:translate(-50%,0); }
+  `);
+
+  // Class used to hide the parsed [STATUS] line after reading it
+  GM_addStyle(`.kstat-status-line{ display:none !important; }`);
+
+  // ---------------- DOM refs ----------------
+  let root, bodyEl, miniEl, headerEl, nubEl;
+
+  // ---------------- Mount ----------------
+  function mount(){
+    if (root) return;
+    root = document.createElement('div');
+    root.className = 'kstat';
+    positionByDock();
+
+    root.innerHTML = `
+      <div class="ks-h">
+        <div class="ks-row">
+          <div class="ks-title">Status</div>
+          <select class="ks-sel" id="ks-char"></select>
+        </div>
+        <div class="ks-row">
+          <button class="ks-btn" data-act="minimize">Minimize</button>
+          <button class="ks-btn" data-act="maximize">Maximize</button>
+          <button class="ks-btn" data-act="dock">Dock</button>
+          <input class="ks-num" id="ks-scale" type="number" min="0.7" max="1.4" step="0.05" value="${state.scale}">
+          <button class="ks-btn" data-act="hide">Hide</button>
+        </div>
+      </div>
+      <div class="ks-b"></div>
+      <div class="ks-f">
+        <div class="ks-row">
+          <span style="opacity:.75">Accepted format:</span>
+          <code>[STATUS] {"char":"Kim","mood":72,"stress":18,"energy":64,"health":88,"will":74}</code>
+        </div>
+        <div class="ks-row">
+          <button class="ks-btn" data-act="reset">Reset character</button>
+        </div>
+      </div>
+      <div class="kmini"></div>
+    `;
+
+    document.body.appendChild(root);
+    headerEl = root.querySelector('.ks-h');
+    bodyEl   = root.querySelector('.ks-b');
+    miniEl   = root.querySelector('.kmini');
+
+    ensureNub();
+
+    root.addEventListener('click', onClick);
+    root.querySelector('#ks-scale').addEventListener('change', e => {
+      state.scale = Math.max(0.7, Math.min(1.4, Number(e.target.value)||1)); applyScale(); saveState();
+    });
+
+    // Hotkeys
+    window.addEventListener('keydown', onHotkeys, true);
+
+    enableDrag(headerEl, root);
+    renderCharSelect();
+    render();
+    applyScale();
+    updateControls();
+
+    GM_registerMenuCommand('Toggle Status', () => toggleVisible());
+  }
+
+  // ---------------- Hotkeys ----------------
+  function onHotkeys(ev){
+    // Alt+Shift+S -> show/hide
+    if (ev.altKey && ev.shiftKey && ev.key.toLowerCase() === 's'){ ev.preventDefault(); toggleVisible(); }
+    // Alt+Shift+M -> minimize/maximize
+    if (ev.altKey && ev.shiftKey && ev.key.toLowerCase() === 'm'){ ev.preventDefault(); toggleMinMax(); }
+  }
+
+  // ---------------- UI actions ----------------
+  function updateControls(){
+    const btnMin = root.querySelector('[data-act="minimize"]');
+    const btnMax = root.querySelector('[data-act="maximize"]');
+    btnMin.style.display = state.minimized ? 'none' : '';
+    btnMax.style.display = state.minimized ? '' : 'none';
+    root.classList.toggle('min', !!state.minimized);
+    if (nubEl) nubEl.className = `kstat-nub ${state.dock}`;
+  }
+
+  function applyScale(){ root.style.transform = `scale(${state.scale})`; }
+
+  function toggleVisible(){
+    state.visible = !state.visible; saveState();
+    root.classList.toggle('kstat-hidden', !state.visible);
+    updateNub();
+  }
+
+  function toggleMinMax(){
+    state.minimized = !state.minimized; saveState();
+    updateControls();
+  }
+
+  function cycleDock(){
+    const order = ['bottom-left','bottom-right','top-right','top-left'];
+    const ix = order.indexOf(state.dock);
+    state.dock = order[(ix+1)%order.length];
+    saveState();
+    positionByDock();
+    updateNub();
+  }
+
+  function positionByDock(){
+    root?.classList.remove('top-left','top-right','bottom-left','bottom-right');
+    if (!root) return;
+    root.classList.add(
+      state.dock==='top-left'?'top-left':
+      state.dock==='top-right'?'top-right':
+      state.dock==='bottom-right'?'bottom-right':'bottom-left'
+    );
+  }
+
+  function onClick(e){
+    const act = e.target?.dataset?.act; if (!act) return;
+    if (act==='minimize') return toggleMinMax();
+    if (act==='maximize') return toggleMinMax();
+    if (act==='dock') return cycleDock();
+    if (act==='hide') return toggleVisible();
+    if (act==='reset') return resetChar();
+  }
+
+  // ---------------- Nub (rescue handle) ----------------
+  function ensureNub(){
+    if (nubEl && document.body.contains(nubEl)) return;
+    nubEl = document.createElement('div');
+    nubEl.className = `kstat-nub ${state.dock}`;
+    nubEl.innerHTML = `<span>Status ▸</span>`;
+    nubEl.addEventListener('click', () => {
+      state.visible = true; saveState();
+      root.classList.remove('kstat-hidden');
+      updateNub();
+    });
+    document.body.appendChild(nubEl);
+    updateNub();
+  }
+
+  function updateNub(){
+    if (!nubEl) return;
+    nubEl.className = `kstat-nub ${state.dock}`;
+    nubEl.style.display = state.visible ? 'none' : '';
+  }
+
+  // ---------------- Characters & metrics ----------------
+  function ensureChar(name){
+    if (!state.metrics[name]){
+      state.metrics[name] = Object.fromEntries(allowedKeys.map(k => [k, 50]));
+    } else {
+      for (const k of allowedKeys) if (!(k in state.metrics[name])) state.metrics[name][k] = 50;
+    }
+  }
+  function charList(){
+    const keys = Object.keys(state.metrics);
+    if (!keys.length) return ['Kim'];
+    return keys;
+  }
+  function renderCharSelect(){
+    const sel = root.querySelector('#ks-char');
+    const list = charList();
+    if (!state.selectedCharacter) state.selectedCharacter = list[0];
+    ensureChar(state.selectedCharacter);
+    sel.innerHTML = list.map(n => `<option ${n===state.selectedCharacter?'selected':''}>${esc(n)}</option>`)
+      .join('') + `<option value="__new__">+ New…</option>`;
+    sel.onchange = () => {
+      const v = sel.value;
+      if (v === '__new__'){
+        const name = prompt('Character name:','Kim');
+        if (!name){ renderCharSelect(); return; }
+        state.selectedCharacter = name.trim();
+        ensureChar(state.selectedCharacter);
+        saveState(); renderCharSelect(); render();
+        return;
+      }
+      state.selectedCharacter = v;
+      ensureChar(v);
+      saveState(); render();
+    };
+  }
+
+  function render(){
+    const who = state.selectedCharacter;
+    ensureChar(who);
+    const vals = state.metrics[who];
+    const rows = allowedKeys.map(k => {
+      const v = clamp100(vals[k]);
+      const clr = autoColor(v);
+      return `
+        <div class="bar" data-key="${k}">
+          <div class="lbl" title="${esc(k)}">${esc(cap(k))}</div>
+          <div class="track"><div class="fill" style="width:${v}%; background:${clr}"></div></div>
+          <div class="pct">${v}</div>
+        </div>`;
+    }).join('');
+    bodyEl.innerHTML = rows;
+
+    bodyEl.querySelectorAll('.bar .track').forEach(track => {
+      const row = track.closest('.bar'); const key = row.dataset.key;
+      const on = (ev) => {
+        const r = track.getBoundingClientRect();
+        const t = clamp01((ev.clientX - r.left) / r.width);
+        state.metrics[state.selectedCharacter][key] = Math.round(t*100);
+        saveState();
+        const v = state.metrics[state.selectedCharacter][key];
+        track.querySelector('.fill').style.width = v+'%';
+        track.querySelector('.fill').style.background = autoColor(v);
+        row.querySelector('.pct').textContent = v;
+        renderMini();
+      };
+      track.addEventListener('mousedown', ev => {
+        on(ev);
+        const move = e2 => on(e2);
+        const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+        window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+      });
+      track.addEventListener('contextmenu', ev => {
+        ev.preventDefault();
+        state.metrics[state.selectedCharacter][key] = 50; saveState(); render();
+      });
+    });
+
+    renderMini();
+  }
+
+  function renderMini(){
+    const who = state.selectedCharacter; const vals = state.metrics[who];
+    miniEl.innerHTML = allowedKeys.map(k => {
+      const v = clamp100(vals[k]); const clr = autoColor(v);
+      return `<div class="mcell" title="${cap(k)}: ${v}"><div class="mfill" style="width:${v}%; background:${clr}"></div></div>`;
+    }).join('');
+  }
+
+  function resetChar(){
+    if (!confirm('Reset this character\'s metrics to 50?')) return;
+    const who = state.selectedCharacter; state.metrics[who] = Object.fromEntries(allowedKeys.map(k => [k, 50]));
+    saveState(); render();
+  }
+
+  // ---------------- Ingest & masking: [STATUS] JSON only ----------------
+  const processedMsgs = new WeakSet();
+
+  // Replace any visible [STATUS] {...} line at the end of a block with a hidden span, after parsing.
+  function maskStatusLine(container){
+    if (!container) return;
+    try {
+      const html = container.innerHTML;
+      // Global + multiline: hide each matching trailing [STATUS] line in the block
+      const next = html.replace(/\s*\[STATUS\]\s*\{[\s\S]*?\}\s*$/gm,
+        '<span class="kstat-status-line" aria-hidden="true"></span>');
+      if (next !== html) container.innerHTML = next;
+    } catch {}
+  }
+
+  function bootObserver(){
+    const rootObs = document.documentElement;
+    const mo = new MutationObserver(muts => {
+      for (const m of muts){
+        for (const node of m.addedNodes){
+          scanNode(node);
+        }
+      }
+    });
+    mo.observe(rootObs, { childList:true, subtree:true });
+    setTimeout(()=> scanNode(document.body), 700);
+  }
+
+  function scanNode(node){
+    if (!node || node.nodeType !== 1) return;
+    const candidates = node.matches?.('[data-testid*="message"], [class*="message"], [role="article"], [role="listitem"]')
+      ? [node] : Array.from(node.querySelectorAll('[data-testid*="message"], [class*="message"], [role="article"], [role="listitem"]'));
+    if (!candidates.length){
+      const blocks = Array.from(node.querySelectorAll('p, div, pre, code')).slice(-50);
+      for (const el of blocks) tryParseStatusFromElement(el);
+      return;
+    }
+    for (const el of candidates) tryParseStatusFromElement(el);
+  }
+
+  function tryParseStatusFromElement(el){
+    if (!el || processedMsgs.has(el)) return;
+    const txt = el.innerText || el.textContent || '';
+    if (!txt || txt.indexOf('[STATUS]') === -1) return;
+
+    const m = txt.match(/\[STATUS\]\s*(\{[\s\S]*?\})\s*$/m);
+    if (!m) return;
+
+    let obj; try { obj = JSON.parse(m[1]); } catch { return; }
+    const who = String(obj.char || '').trim(); if (!who) return;
+
+    const payload = {};
+    for (const k of allowedKeys){
+      if (Object.prototype.hasOwnProperty.call(obj, k)) payload[k] = clamp100(obj[k]);
+    }
+    if (!Object.keys(payload).length) return;
+
+    ensureChar(who);
+    Object.assign(state.metrics[who], payload);
+    saveState();
+    if (!state.selectedCharacter) state.selectedCharacter = who;
+    if (state.selectedCharacter === who) render();
+    renderCharSelect();
+    root.classList.add('flash'); setTimeout(()=> root.classList.remove('flash'), 320);
+
+    processedMsgs.add(el);
+    // Hide the visible [STATUS] line for your eyes only
+    maskStatusLine(el);
+  }
+
+  // ---------------- Drag behavior ----------------
+  function enableDrag(handle, target){
+    let dragging = false, sx=0, sy=0, sl=0, st=0;
+    handle.addEventListener('mousedown', ev => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      const r = target.getBoundingClientRect();
+      sx = ev.clientX; sy = ev.clientY; sl = r.left; st = r.top;
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+    function onMove(ev){
+      if (!dragging) return;
+      const dx = ev.clientX - sx, dy = ev.clientY - sy;
+      target.style.inset = 'auto auto auto auto';
+      target.style.left = `${sl + dx}px`;
+      target.style.top  = `${st + dy}px`;
+    }
+    function onUp(){ dragging = false; document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup', onUp); }
+  }
+
+  // ---------------- Boot ----------------
+  function boot(){
+    mount();
+    root.classList.toggle('kstat-hidden', !state.visible);
+    root.classList.toggle('min', !!state.minimized);
+
+    // Keep panel alive across SPA changes
+    const mo = new MutationObserver(()=> { if (!document.body.contains(root)) { root = null; mount(); } });
+    mo.observe(document.documentElement, { childList:true, subtree:true });
+
+    bootObserver();
+  }
+
+  setTimeout(boot, 600);
+
+})();
